@@ -1,0 +1,36 @@
+# PyInstaller build artifacts
+build/
+dist/
+*.spec.bak
+
+# Compiled executable
+*.exe
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environment
+venv/
+env/
+.venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Distribution
+*.zip
+*.tar.gz
+*.7z
+
+# Credentials (in case keyring falls back to file)
+*.keyring
