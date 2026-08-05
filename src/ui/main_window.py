@@ -5,9 +5,11 @@
 """
 
 import os
+import shutil
 import sys
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QPoint, Qt, QThread, Signal
+from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (
     QMainWindow,
     QMenuBar,
@@ -19,12 +21,18 @@ from PySide6.QtWidgets import (
 )
 
 from src.core.deepseek_client import DeepSeekClient
+from src.core.global_selection import (
+    GlobalMouseSelectionMonitor,
+    SelectionTextCapture,
+    is_current_process_foreground,
+)
 from src.core.translator import TranslationResult, Translator
 from src.models.config_manager import ConfigManager
 from src.models.glossary_manager import GlossaryManager
 from src.ui.glossary_dialog import GlossaryDialog, AddEditEntryDialog
 from src.ui.settings_dialog import SettingsDialog
 from src.ui.styles import APP_STYLESHEET
+from src.ui.translation_popup import TranslationPopup
 from src.ui.translate_widget import TranslateWidget
 from src.utils.credential_store import get_api_key, has_api_key
 
@@ -38,6 +46,16 @@ def _get_data_dir() -> str:
 
     data_dir = os.path.join(base, "data")
     os.makedirs(data_dir, exist_ok=True)
+
+    # 单文件程序首次启动时，将 PyInstaller 内嵌的默认术语库复制到
+    # EXE 旁的可写 data 目录；已有用户术语库绝不会被覆盖。
+    if getattr(sys, "frozen", False):
+        glossary_path = os.path.join(data_dir, "glossary.json")
+        bundle_dir = getattr(sys, "_MEIPASS", "")
+        bundled_glossary = os.path.join(bundle_dir, "data", "glossary.json")
+        if not os.path.exists(glossary_path) and os.path.exists(bundled_glossary):
+            shutil.copy2(bundled_glossary, glossary_path)
+
     return data_dir
 
 
@@ -125,6 +143,47 @@ class WordMeaningWorker(QThread):
             self.error.emit(self._word, str(e))
 
 
+class ScreenTranslateWorker(QThread):
+    """独立执行屏幕选区翻译，并携带请求编号防止结果串台。"""
+
+    result_ready = Signal(int, object)
+    failed = Signal(int, str)
+
+    def __init__(
+        self,
+        request_id: int,
+        translator: Translator,
+        text: str,
+        direction: str,
+    ):
+        super().__init__()
+        self._request_id = request_id
+        self._translator = translator
+        self._text = text
+        self._direction = direction
+
+    def run(self):
+        try:
+            result = self._translator.translate(self._text, self._direction)
+            self.result_ready.emit(self._request_id, result)
+        except Exception as exc:
+            self.failed.emit(self._request_id, str(exc))
+
+
+def _detect_translation_direction(text: str) -> str:
+    """根据中英文字符占比自动选择屏幕翻译方向。"""
+    chinese_count = sum("\u4e00" <= char <= "\u9fff" for char in text)
+    latin_count = sum(
+        ("a" <= char.lower() <= "z") for char in text if char.isascii()
+    )
+    language_chars = chinese_count + latin_count
+    if chinese_count and (
+        language_chars == 0 or chinese_count / language_chars >= 0.2
+    ):
+        return "zh2en"
+    return "en2zh"
+
+
 class MainWindow(QMainWindow):
     """应用主窗口。"""
 
@@ -141,6 +200,15 @@ class MainWindow(QMainWindow):
             self._prompt_first_time_setup()
 
         self._word_meaning_worker: WordMeaningWorker | None = None
+        self._screen_monitor: GlobalMouseSelectionMonitor | None = None
+        self._selection_capture = SelectionTextCapture(self)
+        self._translation_popup = TranslationPopup()
+        self._screen_request_id = 0
+        self._screen_workers: dict[int, ScreenTranslateWorker] = {}
+        self._screen_request_keys: dict[int, tuple[str, str]] = {}
+        self._screen_cache: dict[tuple[str, str], TranslationResult] = {}
+        self._screen_selection_start: QPoint | None = None
+        self._screen_selection_bounds: tuple[int, int] | None = None
 
         self._setup_ui()
         self._connect_signals()
@@ -202,9 +270,19 @@ class MainWindow(QMainWindow):
         self.translate_widget.add_to_glossary_requested.connect(self._handle_add_to_glossary)
         self.translate_widget.status_message.connect(self._update_status)
         self.translate_widget.word_lookup_requested.connect(self._handle_word_lookup)
+        self.translate_widget.screen_translation_toggled.connect(
+            self._set_screen_translation_enabled
+        )
 
         self.translate_widget.settings_btn.clicked.connect(self._open_settings)
         self.translate_widget.glossary_btn.clicked.connect(self._open_glossary)
+
+        self._selection_capture.text_captured.connect(
+            self._on_screen_text_captured
+        )
+        self._selection_capture.capture_error.connect(
+            lambda message: self._update_status(message)
+        )
 
     def _get_translator(self) -> Translator:
         api_key = get_api_key()
@@ -280,11 +358,197 @@ class MainWindow(QMainWindow):
         """查词失败。"""
         self.translate_widget.show_word_tooltip(word, f"[Error: {error_msg}]")
 
+    # ---- 屏幕实时翻译 ----
+
+    def _set_screen_translation_enabled(self, enabled: bool):
+        """启动或停止全局拖选监听。"""
+        if enabled:
+            if not has_api_key():
+                self.translate_widget.screen_translation_checkbox.setChecked(False)
+                QMessageBox.warning(
+                    self,
+                    "缺少 API Key",
+                    "请先在设置中配置 DeepSeek API Key，再开启屏幕实时翻译。",
+                )
+                return
+
+            if self._screen_monitor and self._screen_monitor.isRunning():
+                return
+
+            monitor = GlobalMouseSelectionMonitor(self)
+            monitor.selection_started.connect(self._on_global_selection_started)
+            monitor.selection_gesture.connect(self._on_global_selection_gesture)
+            monitor.pointer_clicked.connect(self._on_global_pointer_click)
+            monitor.monitor_error.connect(self._on_screen_monitor_error)
+            monitor.finished.connect(monitor.deleteLater)
+            self._screen_monitor = monitor
+            monitor.start()
+            self._update_status("屏幕实时翻译已开启 - 拖选任意文字即可翻译")
+            return
+
+        self._screen_request_id += 1
+        self._selection_capture.abort()
+        self._translation_popup.hide()
+        self._translation_popup.clear_selection_vertical_bounds()
+        self._screen_selection_start = None
+        self._screen_selection_bounds = None
+        monitor = self._screen_monitor
+        self._screen_monitor = None
+        if monitor:
+            monitor.stop_monitoring()
+            monitor.wait(1000)
+        self._update_status("屏幕实时翻译已关闭")
+
+    def _on_screen_monitor_error(self, message: str):
+        self._screen_monitor = None
+        self.translate_widget.screen_translation_checkbox.setChecked(False)
+        QMessageBox.warning(self, "屏幕实时翻译", message)
+        self._update_status(message)
+
+    def _on_global_selection_started(self, x: int, y: int):
+        """记录 Qt 逻辑坐标中的拖选起点，用于让弹窗避开完整选区。"""
+        del x, y
+        if (
+            self.translate_widget.screen_translation_checkbox.isChecked()
+            and not is_current_process_foreground()
+        ):
+            self._screen_selection_start = QCursor.pos()
+        else:
+            self._screen_selection_start = None
+
+    def _on_global_selection_gesture(self, x: int, y: int):
+        del x, y  # Win32 钩子坐标可能是物理像素；统一改用 Qt 逻辑坐标。
+        # 在本软件内部选词时沿用原有查词行为，不重复触发屏幕翻译。
+        if is_current_process_foreground():
+            return
+        if self.translate_widget.screen_translation_checkbox.isChecked():
+            cursor_position = QCursor.pos()
+            start_position = self._screen_selection_start or cursor_position
+            # 鼠标坐标通常位于文字行中部；上下各扩展 16px 近似覆盖字形高度。
+            self._screen_selection_bounds = (
+                min(start_position.y(), cursor_position.y()) - 16,
+                max(start_position.y(), cursor_position.y()) + 16,
+            )
+            self._selection_capture.begin_capture(
+                cursor_position.x(), cursor_position.y()
+            )
+
+    def _on_global_pointer_click(self, x: int, y: int):
+        """单击弹窗外部意味着原选区被取消，立即关闭悬浮译文。"""
+        del x, y  # 与弹窗 geometry 使用同一套 Qt 逻辑坐标。
+        if not self.translate_widget.screen_translation_checkbox.isChecked():
+            return
+        cursor_position = QCursor.pos()
+        if (
+            self._translation_popup.isVisible()
+            and self._translation_popup.geometry().contains(cursor_position)
+        ):
+            return
+
+        self._screen_request_id += 1
+        self._selection_capture.abort()
+        self._translation_popup.hide()
+        self._translation_popup.clear_selection_vertical_bounds()
+        self._screen_selection_start = None
+        self._screen_selection_bounds = None
+
+    def _on_screen_text_captured(self, text: str, anchor: QPoint):
+        text = text.strip()
+        if len(text) < 2:
+            return
+        if self._screen_selection_bounds is not None:
+            self._translation_popup.set_selection_vertical_bounds(
+                *self._screen_selection_bounds
+            )
+        else:
+            self._translation_popup.clear_selection_vertical_bounds()
+        if len(text) > 20000:
+            self._translation_popup.show_loading(anchor, "en2zh")
+            self._translation_popup.show_error(
+                "选中文字超过 20,000 个字符，请缩小选区后重试。"
+            )
+            return
+
+        direction = _detect_translation_direction(text)
+        request_key = (text, direction)
+        self._screen_request_id += 1
+        request_id = self._screen_request_id
+        self._translation_popup.show_loading(anchor, direction)
+
+        cached = self._screen_cache.get(request_key)
+        if cached is not None:
+            self._translation_popup.show_translation(
+                cached.translated_text, cached.matched_terms_count
+            )
+            self._update_status("屏幕翻译完成（缓存）")
+            return
+
+        try:
+            translator = self._get_translator()
+        except Exception as exc:
+            self._translation_popup.show_error(f"初始化翻译失败：{exc}")
+            return
+
+        worker = ScreenTranslateWorker(
+            request_id=request_id,
+            translator=translator,
+            text=text,
+            direction=direction,
+        )
+        self._screen_workers[request_id] = worker
+        self._screen_request_keys[request_id] = request_key
+        worker.result_ready.connect(self._on_screen_translation_done)
+        worker.failed.connect(self._on_screen_translation_error)
+        worker.finished.connect(
+            lambda request_id=request_id: self._cleanup_screen_worker(request_id)
+        )
+        worker.start()
+
+    def _on_screen_translation_done(
+        self, request_id: int, result: TranslationResult
+    ):
+        request_key = self._screen_request_keys.get(request_id)
+        if request_key is not None:
+            self._screen_cache[request_key] = result
+            if len(self._screen_cache) > 50:
+                oldest_key = next(iter(self._screen_cache))
+                self._screen_cache.pop(oldest_key, None)
+
+        if (
+            request_id != self._screen_request_id
+            or not self.translate_widget.screen_translation_checkbox.isChecked()
+        ):
+            return
+
+        self._translation_popup.show_translation(
+            result.translated_text, result.matched_terms_count
+        )
+        self.status_model = result.usage.get("model", self._config.model)
+        self._update_status(
+            f"屏幕翻译完成 - Tokens: {result.usage.get('total_tokens', 0)}"
+        )
+
+    def _on_screen_translation_error(self, request_id: int, message: str):
+        if (
+            request_id != self._screen_request_id
+            or not self.translate_widget.screen_translation_checkbox.isChecked()
+        ):
+            return
+        self._translation_popup.show_error(message)
+        self._update_status(f"屏幕翻译失败: {message}")
+
+    def _cleanup_screen_worker(self, request_id: int):
+        worker = self._screen_workers.pop(request_id, None)
+        self._screen_request_keys.pop(request_id, None)
+        if worker:
+            worker.deleteLater()
+
     # ---- 术语库 ----
 
     def _open_glossary(self):
         dialog = GlossaryDialog(self._glossary, self)
         dialog.exec()
+        self._screen_cache.clear()
         self._update_status("Glossary updated")
 
     def _handle_add_to_glossary(self, source_term: str, target_term: str):
@@ -322,6 +586,7 @@ class MainWindow(QMainWindow):
     def _open_settings(self):
         dialog = SettingsDialog(self._config, self)
         dialog.exec()
+        self._screen_cache.clear()
         self.status_model = self._config.model
         self._update_status("Settings updated")
 
@@ -335,9 +600,9 @@ class MainWindow(QMainWindow):
             "<p>Professional AI translation tool powered by DeepSeek.</p>"
             "<p><b>Domain:</b> Control Theory, Robotics, Automation</p>"
             "<p><b>Features:</b> CN-EN bidirectional · Custom Glossary · CSV Import/Export "
-            "· Word Hover Meanings</p>"
+            "· Screen Selection Translation · Word Hover Meanings</p>"
             "<hr>"
-            "<p style='color: #a6adc8;'>PySide6 + DeepSeek API</p>",
+            "<p style='color: #716b62;'>PySide6 + DeepSeek API</p>",
         )
 
     # ---- 窗口事件 ----
@@ -359,6 +624,19 @@ class MainWindow(QMainWindow):
                 self._open_settings()
 
     def closeEvent(self, event):
+        self._selection_capture.abort()
+        if self._screen_monitor:
+            self._screen_monitor.stop_monitoring()
+            self._screen_monitor.wait(1000)
+            self._screen_monitor = None
+        self._translation_popup.close()
+
+        # 网络请求不能被 OpenAI SDK 立即取消；退出时短暂等待后结束残留线程。
+        for worker in list(self._screen_workers.values()):
+            if worker.isRunning() and not worker.wait(500):
+                worker.terminate()
+                worker.wait(500)
+
         self._config.window_geometry = self.saveGeometry()
         self._config.window_state = self.saveState()
         super().closeEvent(event)

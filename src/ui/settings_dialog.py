@@ -96,7 +96,7 @@ class SettingsDialog(QDialog):
         hint_label = QLabel(
             "Temperature 越低翻译越稳定一致，越高越有创造性。\n翻译建议范围: 0.1 - 0.5"
         )
-        hint_label.setStyleSheet("color: #a6adc8; font-size: 11px;")
+        hint_label.setStyleSheet("color: #716b62; font-size: 11px;")
         model_layout.addRow("", hint_label)
 
         layout.addWidget(model_group)
@@ -152,7 +152,7 @@ class SettingsDialog(QDialog):
             if not api_key:
                 self.test_result_label.setText("❌ 请先输入 API Key")
                 self.test_result_label.setStyleSheet(
-                    "color: #f38ba8; font-size: 12px;"
+                    "color: #a33f45; font-size: 12px;"
                 )
                 return
 
@@ -182,10 +182,10 @@ class SettingsDialog(QDialog):
 
         if success:
             self.test_result_label.setText(f"✅ {message}")
-            self.test_result_label.setStyleSheet("color: #a6e3a1; font-size: 12px;")
+            self.test_result_label.setStyleSheet("color: #477a55; font-size: 12px;")
         else:
             self.test_result_label.setText(f"❌ {message}")
-            self.test_result_label.setStyleSheet("color: #f38ba8; font-size: 12px;")
+            self.test_result_label.setStyleSheet("color: #a33f45; font-size: 12px;")
 
     def _on_save(self):
         """保存设置。"""

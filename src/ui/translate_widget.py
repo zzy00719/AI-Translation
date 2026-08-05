@@ -1,6 +1,6 @@
 """
 翻译面板 Widget。
-选中原文词语 → 自动显示多义项。
+输入文本自动翻译 + 选中原文词语自动显示多义项。
 """
 
 from PySide6.QtCore import Qt, Signal, QTimer
@@ -8,6 +8,7 @@ from PySide6.QtGui import QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -29,12 +30,20 @@ class TranslateWidget(QWidget):
     translate_requested = Signal(str, str)          # (text, direction)
     add_to_glossary_requested = Signal(str, str)    # (source_term, target_term)
     status_message = Signal(str)
-    word_lookup_requested = Signal(str, str)         # (word, direction) — 请求多义项
+    word_lookup_requested = Signal(str, str)         # (word, direction)
+    screen_translation_toggled = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        self._direction = "zh2en"
-        self._last_looked_up = ""  # 避免同一词重复查询
+        self._direction = "en2zh"                    # 默认英→中
+        self._last_looked_up = ""
+        self._suppress_auto = False                  # 程序设文本时不触发自动翻译
+
+        # 自动翻译防抖：输入停止 600ms 后自动翻译
+        self._auto_translate_timer = QTimer(self)
+        self._auto_translate_timer.setSingleShot(True)
+        self._auto_translate_timer.setInterval(600)
+        self._auto_translate_timer.timeout.connect(self._on_auto_translate)
 
         # 选中防抖：选中停止 400ms 后触发查词
         self._lookup_timer = QTimer(self)
@@ -63,7 +72,7 @@ class TranslateWidget(QWidget):
 
         self.radio_zh2en = QRadioButton("中 -> 英")
         self.radio_en2zh = QRadioButton("英 -> 中")
-        self.radio_zh2en.setChecked(True)
+        self.radio_en2zh.setChecked(True)
 
         self._dir_button_group = QButtonGroup(self)
         self._dir_button_group.addButton(self.radio_zh2en, 0)
@@ -73,10 +82,21 @@ class TranslateWidget(QWidget):
         direction_group.addWidget(self.radio_zh2en)
         direction_group.addWidget(self.radio_en2zh)
 
+        self.screen_translation_checkbox = QCheckBox("屏幕实时翻译")
+        self.screen_translation_checkbox.setToolTip(
+            "开启后，在其他软件中用鼠标选中文字即可自动翻译。\n"
+            "选中文字会发送到当前配置的 DeepSeek API。"
+        )
+        self.screen_translation_checkbox.toggled.connect(
+            self.screen_translation_toggled.emit
+        )
+
         self.settings_btn = QPushButton("设置")
         self.glossary_btn = QPushButton("术语库")
 
         direction_group.addSpacing(16)
+        direction_group.addWidget(self.screen_translation_checkbox)
+        direction_group.addSpacing(8)
         direction_group.addWidget(self.settings_btn)
         direction_group.addWidget(self.glossary_btn)
 
@@ -106,13 +126,14 @@ class TranslateWidget(QWidget):
         input_header.addStretch()
 
         hint_label = QLabel("选中词语可查看多义项")
-        hint_label.setStyleSheet("color: #6c7086; font-size: 11px;")
+        hint_label.setStyleSheet("color: #716b62; font-size: 11px;")
         input_header.addWidget(hint_label)
         input_layout.addLayout(input_header)
 
         self.input_text = QTextEdit()
-        self.input_text.setPlaceholderText("在此输入或粘贴待翻译文本...")
+        self.input_text.setPlaceholderText("在此输入或粘贴英文文本，自动翻译...")
         self.input_text.setAcceptRichText(False)
+        self.input_text.textChanged.connect(self._on_text_changed)
         self.input_text.selectionChanged.connect(self._on_selection_changed)
         input_layout.addWidget(self.input_text)
 
@@ -201,19 +222,44 @@ class TranslateWidget(QWidget):
     def _on_direction_changed(self, button: QRadioButton):
         if button == self.radio_zh2en:
             self._direction = "zh2en"
-            self.input_text.setPlaceholderText("在此输入中文文本...")
+            self.input_text.setPlaceholderText("在此输入或粘贴中文文本，自动翻译...")
         else:
             self._direction = "en2zh"
-            self.input_text.setPlaceholderText("在此输入英文文本...")
+            self.input_text.setPlaceholderText("在此输入或粘贴英文文本，自动翻译...")
+
+    def _on_text_changed(self):
+        """输入文本变化：启动自动翻译防抖。"""
+        if self._suppress_auto:
+            return
+        text = self.input_text.toPlainText().strip()
+        if not text:
+            self._auto_translate_timer.stop()
+            self.output_text.clear()
+            return
+        self._auto_translate_timer.start()
+
+    def _on_auto_translate(self):
+        """防抖结束，自动触发翻译。"""
+        text = self.input_text.toPlainText().strip()
+        if not text:
+            return
+        self._auto_translate_timer.stop()
+        self._do_translate(text)
+
+    def _do_translate(self, text: str):
+        """执行翻译（自动或手动共用）。"""
+        self.translate_btn.setEnabled(False)
+        self.translate_btn.setText("翻译中...")
+        self.translate_requested.emit(text, self._direction)
 
     def _on_translate(self):
+        """手动触发翻译（按钮或 Ctrl+Enter）。"""
         text = self.input_text.toPlainText().strip()
         if not text:
             self.status_message.emit("请输入待翻译文本")
             return
-        self.translate_btn.setEnabled(False)
-        self.translate_btn.setText("翻译中...")
-        self.translate_requested.emit(text, self._direction)
+        self._auto_translate_timer.stop()
+        self._do_translate(text)
 
     def _on_copy(self):
         text = self.output_text.toPlainText().strip()
@@ -222,8 +268,10 @@ class TranslateWidget(QWidget):
             self.status_message.emit("已复制")
 
     def _on_clear(self):
+        self._suppress_auto = True
         self.input_text.clear()
         self.output_text.clear()
+        self._suppress_auto = False
         self.input_text.setFocus()
         self.add_to_glossary_btn.setEnabled(False)
 
@@ -270,12 +318,16 @@ class TranslateWidget(QWidget):
     # ---- 外部接口 ----
 
     def set_translation_result(self, text: str):
+        self._suppress_auto = True
         self.output_text.setPlainText(text)
+        self._suppress_auto = False
         self.translate_btn.setEnabled(True)
         self.translate_btn.setText("翻译 (Ctrl+Enter)")
 
     def set_translation_error(self, error_message: str):
+        self._suppress_auto = True
         self.output_text.setPlainText(f"[Error] {error_message}")
+        self._suppress_auto = False
         self.translate_btn.setEnabled(True)
         self.translate_btn.setText("翻译 (Ctrl+Enter)")
 

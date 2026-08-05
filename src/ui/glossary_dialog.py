@@ -200,7 +200,7 @@ class GlossaryDialog(QDialog):
         # ---- 统计信息 ----
         info_layout = QHBoxLayout()
         self.count_label = QLabel()
-        self.count_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
+        self.count_label.setStyleSheet("color: #716b62; font-size: 12px;")
         info_layout.addWidget(self.count_label)
         info_layout.addStretch()
 
